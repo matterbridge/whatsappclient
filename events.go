@@ -303,6 +303,12 @@ func (c *Client) handleSpecialMessage(ctx context.Context, evt *events.Message, 
 		return true
 	}
 
+	if secEnc := msg.GetSecretEncryptedMessage(); secEnc != nil && secEnc.GetSecretEncType() == waE2E.SecretEncryptedMessage_MESSAGE_EDIT {
+		c.handleIncomingSecretEdit(ctx, evt, chatJID, senderJID, isSelfNote, secEnc)
+
+		return true
+	}
+
 	protoMsg := msg.GetProtocolMessage()
 	if protoMsg == nil {
 		if ed := msg.GetEditedMessage().GetMessage(); ed != nil {
@@ -355,6 +361,48 @@ func (c *Client) handleIncomingEncReaction(
 	}
 
 	c.handleIncomingReaction(ctx, evt, chatJID, senderJID, isSelfNote, react)
+}
+
+func (c *Client) handleIncomingSecretEdit(
+	ctx context.Context,
+	evt *events.Message,
+	chatJID, senderJID types.JID,
+	isSelfNote bool,
+	secEnc *waE2E.SecretEncryptedMessage,
+) {
+	c.RLock()
+	wa := c.wa
+	c.RUnlock()
+
+	if wa == nil {
+		return
+	}
+
+	decrypted, err := wa.DecryptSecretEncryptedMessage(ctx, evt)
+	if err != nil {
+		c.logger.Debugf("failed to decrypt WhatsApp secret edit in %s: %v", chatJID.String(), err)
+
+		return
+	}
+
+	protoMsg := decrypted.GetProtocolMessage()
+	if protoMsg == nil {
+		if ed := decrypted.GetEditedMessage().GetMessage(); ed != nil {
+			protoMsg = ed.GetProtocolMessage()
+		}
+	}
+
+	if protoMsg == nil {
+		protoMsg = &waE2E.ProtocolMessage{
+			Key:           secEnc.GetTargetMessageKey(),
+			Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+			EditedMessage: decrypted,
+		}
+	} else if protoMsg.GetKey() == nil {
+		protoMsg.Key = secEnc.GetTargetMessageKey()
+	}
+
+	c.handleIncomingEdit(ctx, evt, chatJID, senderJID, isSelfNote, protoMsg)
 }
 
 func (c *Client) handleIncomingReaction(
