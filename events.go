@@ -395,21 +395,27 @@ func rewriteMentionTokens(text string, remaps map[string]string) string {
 	var out strings.Builder
 
 	for i := 0; i < len(text); {
-		if text[i] == '@' && (i == 0 || !isASCIIWordByte(text[i-1])) {
+		if nextIdx, ok := matchCodeOrURLSpan(text, i); ok {
+			out.WriteString(text[i:nextIdx])
+
+			i = nextIdx
+
+			continue
+		}
+
+		if text[i] == '@' && canStartMentionByte(text, i) {
 			j := i + 1
 			for j < len(text) && isASCIIWordByte(text[j]) {
 				j++
 			}
 
-			if j > i+1 {
-				if repl, ok := remaps[text[i+1:j]]; ok {
-					out.WriteByte('@')
-					out.WriteString(repl)
+			if repl, end, ok := lookupRemapToken(text, i, j, remaps); ok {
+				out.WriteByte('@')
+				out.WriteString(repl)
 
-					i = j
+				i = end
 
-					continue
-				}
+				continue
 			}
 		}
 
@@ -418,6 +424,57 @@ func rewriteMentionTokens(text string, remaps map[string]string) string {
 	}
 
 	return out.String()
+}
+
+func canStartMentionByte(text string, i int) bool {
+	if i == 0 || !isASCIIWordByte(text[i-1]) {
+		return true
+	}
+
+	return text[i-1] == '_' && (i == 1 || !isASCIIWordByte(text[i-2]))
+}
+
+func lookupRemapToken(text string, atIdx, maxEnd int, remaps map[string]string) (string, int, bool) {
+	for end := maxEnd; end > atIdx+1; end-- {
+		if end < maxEnd && text[end] != '.' && text[end] != '_' {
+			break
+		}
+
+		if repl, ok := remaps[text[atIdx+1:end]]; ok {
+			return repl, end, true
+		}
+	}
+
+	return "", 0, false
+}
+
+func matchCodeOrURLSpan(text string, i int) (int, bool) {
+	if strings.HasPrefix(text[i:], "```") {
+		if end := strings.Index(text[i+3:], "```"); end >= 0 {
+			return i + 3 + end + 3, true
+		}
+
+		return len(text), true
+	}
+
+	if text[i] == '`' {
+		if end := strings.IndexByte(text[i+1:], '`'); end >= 0 {
+			return i + 1 + end + 1, true
+		}
+
+		return i + 1, true
+	}
+
+	if strings.HasPrefix(text[i:], "http://") || strings.HasPrefix(text[i:], "https://") {
+		j := i
+		for j < len(text) && text[j] != ' ' && text[j] != '\t' && text[j] != '\n' && text[j] != '\r' {
+			j++
+		}
+
+		return j, true
+	}
+
+	return i, false
 }
 
 func isASCIIWordByte(b byte) bool {
