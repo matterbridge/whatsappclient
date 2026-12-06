@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -259,6 +260,13 @@ func (c *Client) handleIncomingEdit(
 		return
 	}
 
+	cacheKey := chatJID.String() + ":" + targetID
+	if existing, ok := c.msgCache.Get(cacheKey); ok && existing != nil && existing.SenderJID != "" && existing.SenderJID != senderJID.String() {
+		c.logger.Debugf("ignoring WhatsApp edit for %s from non-author %s (original author %s)", targetID, senderJID.String(), existing.SenderJID)
+
+		return
+	}
+
 	text, attachments, ci := extractMessageContent(protoMsg.GetEditedMessage())
 	if text == "" && len(attachments) == 0 {
 		return
@@ -308,7 +316,13 @@ func (c *Client) handleIncomingRevoke(
 	}
 
 	targetID := key.GetID()
-	c.msgCache.Remove(chatJID.String() + ":" + targetID)
+	cacheKey := chatJID.String() + ":" + targetID
+
+	if !c.isAuthorizedRevoke(chatJID, senderJID, key.GetFromMe(), evt.Info.IsGroup, cacheKey) {
+		return
+	}
+
+	c.msgCache.Remove(cacheKey)
 
 	post := &ChatMessage{
 		ID:              evt.Info.ID,
@@ -328,6 +342,30 @@ func (c *Client) handleIncomingRevoke(
 		UserID:  post.SenderJID,
 		IsGroup: post.IsGroup,
 	})
+}
+
+func (c *Client) isAuthorizedRevoke(chatJID, senderJID types.JID, keyFromMe, isGroup bool, cacheKey string) bool {
+	if keyFromMe {
+		if existing, ok := c.msgCache.Get(cacheKey); ok && existing != nil && existing.SenderJID != "" && existing.SenderJID != senderJID.String() {
+			c.logger.Debugf("ignoring WhatsApp own-message revoke for %s from non-author %s", cacheKey, senderJID.String())
+
+			return false
+		}
+
+		return true
+	}
+
+	if !isGroup {
+		return false
+	}
+
+	if g := c.Users.GetGroup(chatJID.String()); g != nil && len(g.Admins) > 0 && !slices.Contains(g.Admins, senderJID.String()) {
+		c.logger.Debugf("ignoring WhatsApp admin revoke for %s from non-admin %s", cacheKey, senderJID.String())
+
+		return false
+	}
+
+	return true
 }
 
 func (c *Client) resolveKeyAuthorJID(ctx context.Context, chatJID, senderJID types.JID, participant string, keyFromMe, evtFromMe, isGroup bool) string {
