@@ -96,10 +96,11 @@ func (c *Client) announcePresenceAsync() {
 		return
 	}
 
+	c.presencePending.Store(true)
+
 	go func() {
 		err := c.sendPresenceOn(ctx, wa, true)
 		if errors.Is(err, whatsmeow.ErrNoPushName) {
-			c.presencePending.Store(true)
 			c.logger.Debugf("deferring WhatsApp presence announcement until push name syncs: %v", err)
 
 			return
