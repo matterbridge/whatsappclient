@@ -458,7 +458,7 @@ func (c *Client) handleIncomingEdit(
 	}
 
 	cacheKey := chatJID.String() + ":" + targetID
-	if !c.matchesCachedAuthor(ctx, cacheKey, senderJID) {
+	if (!evt.Info.IsFromMe || !protoMsg.GetKey().GetFromMe()) && !c.matchesCachedAuthor(ctx, cacheKey, senderJID) {
 		c.logger.Debugf("ignoring WhatsApp edit for %s from unverified/non-author %s", targetID, senderJID.String())
 
 		return
