@@ -359,18 +359,11 @@ func (c *Client) isAuthorizedRevoke(ctx context.Context, chatJID, senderJID type
 		return false
 	}
 
-	g := c.Users.GetGroup(chatJID.String())
-	if g != nil && slices.Contains(g.Admins, senderJID.String()) {
-		return true
-	}
-
-	// Re-fetch group info before rejecting so a newly promoted admin is not ignored.
-	if fresh := c.refreshGroupInfo(ctx, chatJID); fresh != nil {
-		g = fresh
-	}
-
-	if g != nil && len(g.Admins) > 0 && !slices.Contains(g.Admins, senderJID.String()) {
-		c.logger.Debugf("ignoring WhatsApp admin revoke for %s from non-admin %s", cacheKey, senderJID.String())
+	// Always verify against fresh group metadata and fail closed if lookup fails
+	// or the sender is not a current group administrator.
+	fresh := c.refreshGroupInfo(ctx, chatJID)
+	if fresh == nil || !slices.Contains(fresh.Admins, senderJID.String()) {
+		c.logger.Debugf("ignoring WhatsApp admin revoke for %s from unverified/non-admin %s", cacheKey, senderJID.String())
 
 		return false
 	}
