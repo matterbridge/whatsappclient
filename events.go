@@ -31,6 +31,8 @@ func (c *Client) handleWhatsAppEvent(rawEvt any) {
 		c.handleGroupInfoEvent(evt)
 	case *events.ChatPresence:
 		c.handleChatPresenceEvent(evt)
+	case *events.DeleteForMe:
+		c.handleDeleteForMeEvent(evt)
 	case *events.AppStateSyncComplete:
 		if c.presencePending.Load() && c.enablePresence.Load() {
 			c.announcePresenceAsync()
@@ -193,14 +195,71 @@ func (c *Client) handleMessageEvent(evt *events.Message) {
 }
 
 // isOutboundEcho reports whether evt is a self-echo of a message sent by this
-// client. Edits reuse the original message ID on the wire (edit="1"), so they
-// are never suppressed solely because the original ID is in sentCache.
+// client. Edits and revokes carry a non-empty Edit attribute and may reuse the
+// original message ID on the wire, so they are never suppressed via sentCache.
 func (c *Client) isOutboundEcho(evt *events.Message, sentKey string) bool {
-	if !evt.Info.IsFromMe || evt.IsEdit || evt.Info.Edit == types.EditAttributeMessageEdit {
+	if !evt.Info.IsFromMe || evt.IsEdit || evt.Info.Edit != types.EditAttributeEmpty {
 		return false
 	}
 
 	return c.sentCache.Contains(sentKey)
+}
+
+func (c *Client) handleDeleteForMeEvent(evt *events.DeleteForMe) {
+	if evt == nil || evt.FromFullSync || evt.MessageID == "" || isIgnoredJID(evt.ChatJID) {
+		return
+	}
+
+	ctx := c.eventCtx()
+	isGroup := evt.ChatJID.Server == types.GroupServer
+
+	chatJID := c.resolveChatJID(ctx, evt.ChatJID, types.EmptyJID, isGroup)
+	if chatJID.IsEmpty() {
+		return
+	}
+
+	me := c.Me()
+	if me == nil || me.JID == "" {
+		return
+	}
+
+	isSelfNote := !isGroup && chatJID.String() == me.JID
+
+	targetAuthorJID := me.JID
+
+	if !evt.IsFromMe {
+		if !evt.SenderJID.IsEmpty() {
+			resolved, _ := c.resolveCanonicalJID(ctx, evt.SenderJID, types.EmptyJID)
+			if !resolved.IsEmpty() {
+				targetAuthorJID = resolved.String()
+			}
+		} else if !isGroup {
+			targetAuthorJID = chatJID.String()
+		}
+	}
+
+	cacheKey := chatJID.String() + ":" + evt.MessageID
+	c.msgCache.Remove(cacheKey)
+	c.authorCache.Remove(cacheKey)
+
+	post := &ChatMessage{
+		ID:              evt.MessageID,
+		TargetID:        evt.MessageID,
+		TargetAuthorJID: targetAuthorJID,
+		Timestamp:       evt.Timestamp.UnixMilli(),
+		ConvID:          chatJID.String(),
+		IsGroup:         isGroup,
+		IsSelfNote:      isSelfNote,
+		SenderJID:       me.JID,
+	}
+
+	c.emit(&Message{
+		Type:    EventPostDeleted,
+		Post:    post,
+		ConvID:  post.ConvID,
+		UserID:  post.SenderJID,
+		IsGroup: post.IsGroup,
+	})
 }
 
 func (c *Client) buildChatMessage(
