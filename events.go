@@ -318,7 +318,7 @@ func (c *Client) handleIncomingRevoke(
 	targetID := key.GetID()
 	cacheKey := chatJID.String() + ":" + targetID
 
-	if !c.isAuthorizedRevoke(chatJID, senderJID, key.GetFromMe(), evt.Info.IsGroup, cacheKey) {
+	if !c.isAuthorizedRevoke(ctx, chatJID, senderJID, key.GetFromMe(), evt.Info.IsGroup, cacheKey) {
 		return
 	}
 
@@ -344,7 +344,7 @@ func (c *Client) handleIncomingRevoke(
 	})
 }
 
-func (c *Client) isAuthorizedRevoke(chatJID, senderJID types.JID, keyFromMe, isGroup bool, cacheKey string) bool {
+func (c *Client) isAuthorizedRevoke(ctx context.Context, chatJID, senderJID types.JID, keyFromMe, isGroup bool, cacheKey string) bool {
 	if keyFromMe {
 		if existing, ok := c.msgCache.Get(cacheKey); ok && existing != nil && existing.SenderJID != "" && existing.SenderJID != senderJID.String() {
 			c.logger.Debugf("ignoring WhatsApp own-message revoke for %s from non-author %s", cacheKey, senderJID.String())
@@ -359,13 +359,45 @@ func (c *Client) isAuthorizedRevoke(chatJID, senderJID types.JID, keyFromMe, isG
 		return false
 	}
 
-	if g := c.Users.GetGroup(chatJID.String()); g != nil && len(g.Admins) > 0 && !slices.Contains(g.Admins, senderJID.String()) {
+	g := c.Users.GetGroup(chatJID.String())
+	if g != nil && slices.Contains(g.Admins, senderJID.String()) {
+		return true
+	}
+
+	// Re-fetch group info before rejecting so a newly promoted admin is not ignored.
+	if fresh := c.refreshGroupInfo(ctx, chatJID); fresh != nil {
+		g = fresh
+	}
+
+	if g != nil && len(g.Admins) > 0 && !slices.Contains(g.Admins, senderJID.String()) {
 		c.logger.Debugf("ignoring WhatsApp admin revoke for %s from non-admin %s", cacheKey, senderJID.String())
 
 		return false
 	}
 
 	return true
+}
+
+func (c *Client) refreshGroupInfo(ctx context.Context, groupJID types.JID) *Group {
+	c.RLock()
+	wa := c.wa
+	c.RUnlock()
+
+	if wa == nil {
+		return nil
+	}
+
+	gi, err := wa.GetGroupInfo(ctx, groupJID)
+	if err != nil || gi == nil {
+		return nil
+	}
+
+	fresh := c.groupInfoToModel(ctx, gi)
+	if fresh != nil {
+		c.Users.SetGroup(fresh)
+	}
+
+	return fresh
 }
 
 func (c *Client) resolveKeyAuthorJID(ctx context.Context, chatJID, senderJID types.JID, participant string, keyFromMe, evtFromMe, isGroup bool) string {
