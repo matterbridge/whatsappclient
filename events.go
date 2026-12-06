@@ -160,7 +160,7 @@ func (c *Client) handleMessageEvent(evt *events.Message) {
 
 	// Suppress our own outbound echoes already sent through this client.
 	sentKey := chatJID.String() + ":" + evt.Info.ID
-	if evt.Info.IsFromMe && c.sentCache.Contains(sentKey) {
+	if c.isOutboundEcho(evt, sentKey) {
 		return
 	}
 
@@ -190,6 +190,17 @@ func (c *Client) handleMessageEvent(evt *events.Message) {
 		UserID:  post.SenderJID,
 		IsGroup: post.IsGroup,
 	})
+}
+
+// isOutboundEcho reports whether evt is a self-echo of a message sent by this
+// client. Edits reuse the original message ID on the wire (edit="1"), so they
+// are never suppressed solely because the original ID is in sentCache.
+func (c *Client) isOutboundEcho(evt *events.Message, sentKey string) bool {
+	if !evt.Info.IsFromMe || evt.IsEdit || evt.Info.Edit == types.EditAttributeMessageEdit {
+		return false
+	}
+
+	return c.sentCache.Contains(sentKey)
 }
 
 func (c *Client) buildChatMessage(
