@@ -261,8 +261,8 @@ func (c *Client) handleIncomingEdit(
 	}
 
 	cacheKey := chatJID.String() + ":" + targetID
-	if existing, ok := c.msgCache.Get(cacheKey); ok && existing != nil && existing.SenderJID != "" && existing.SenderJID != senderJID.String() {
-		c.logger.Debugf("ignoring WhatsApp edit for %s from non-author %s (original author %s)", targetID, senderJID.String(), existing.SenderJID)
+	if !c.matchesCachedAuthor(ctx, cacheKey, senderJID) {
+		c.logger.Debugf("ignoring WhatsApp edit for %s from unverified/non-author %s", targetID, senderJID.String())
 
 		return
 	}
@@ -344,10 +344,30 @@ func (c *Client) handleIncomingRevoke(
 	})
 }
 
+func (c *Client) matchesCachedAuthor(ctx context.Context, cacheKey string, senderJID types.JID) bool {
+	existing, ok := c.msgCache.Get(cacheKey)
+	if !ok || existing == nil || existing.SenderJID == "" {
+		return false
+	}
+
+	if existing.SenderJID == senderJID.String() {
+		return true
+	}
+
+	parsed, err := types.ParseJID(existing.SenderJID)
+	if err != nil {
+		return false
+	}
+
+	canon, _ := c.resolveCanonicalJID(ctx, parsed, types.EmptyJID)
+
+	return !canon.IsEmpty() && canon.String() == senderJID.String()
+}
+
 func (c *Client) isAuthorizedRevoke(ctx context.Context, chatJID, senderJID types.JID, keyFromMe, isGroup bool, cacheKey string) bool {
 	if keyFromMe {
-		if existing, ok := c.msgCache.Get(cacheKey); ok && existing != nil && existing.SenderJID != "" && existing.SenderJID != senderJID.String() {
-			c.logger.Debugf("ignoring WhatsApp own-message revoke for %s from non-author %s", cacheKey, senderJID.String())
+		if !c.matchesCachedAuthor(ctx, cacheKey, senderJID) {
+			c.logger.Debugf("ignoring WhatsApp own-message revoke for %s from unverified/non-author %s", cacheKey, senderJID.String())
 
 			return false
 		}
