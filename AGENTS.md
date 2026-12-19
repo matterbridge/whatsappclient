@@ -20,12 +20,14 @@
 ## Git & Version Control Rules (Strict)
 
 - **NEVER** run `git commit`, `git push`, `git tag`, or any command that modifies Git history or remote repositories (including `git commit --amend`, `git rebase`, or `git push --force`).
-- **Read-only Git & GitHub CLI commands are allowed:** `git status`, `git diff`, `git log`, `git show`, and `gh pr view` (or read-only `gh api` queries) for PRs against `42wim/matterircd` and `matterbridge/*` repositories (e.g., `googlechatclient`, `matrixclient`, `matterclient`, `msteamsclient`, `rocketchatclient`, `slackclient`, `signalclient` and any other supported chat protocol clients). Always use `gh pr view` or `gh api` for fetching GitHub PR details and review comments rather than `curl` or Python scripts.
-- **When a task is complete:** Leave all edits in the working tree (unstaged), run `git status` to verify the changed files, and provide a concise summary of the changes plus a suggested commit message and PR title & description for the human to review and commit.
+- **Read-only Git & GitHub CLI commands are allowed:** `git status`, `git diff`, `git log`, `git show`, and `gh pr view` (or read-only `gh api` queries) for PRs against `42wim/matterircd` and `matterbridge/*` repositories (e.g., `googlechatclient`, `matrixclient`, `matterclient`, `msteamsclient`, `rocketchatclient`, `signalclient`, `slackclient`, `whatsappclient`, and any other supported chat protocol clients). Always use `gh pr view` or `gh api` for fetching GitHub PR details and review comments rather than `curl` or Python scripts.
+- **When a task is complete:** Leave all edits in the working tree (unstaged), run `git status` to verify the changed files, and provide a concise summary of the changes plus a suggested commit message for the human to review and commit. Include a suggested GitHub PR title & description only on the first change in a conversation or when explicitly requested (do not repeat it on subsequent follow-up changes).
+- **Commit message format:** Provide a detailed commit message with a concise `<scope>: <imperative summary>` subject line (≤72 chars) followed by a blank line and a wrapped body (~72 chars) explaining the motivation/problem, key changes (using bullet points when multiple distinct changes are included), important design trade-offs or edge cases, and tests added. Keep the PR title a concise, simplified one-line summary.
 - **PR description format:** Provide GitHub PR descriptions in Markdown with the following sections:
-  - `## Summary`: concise overview plus a numbered list of changes with bolded titles and affected file names in backticks (e.g., `1. **Short title (`file.go`):** what changed and why.`).
+  - `## Summary`: concise overview (referencing real GitHub PR/issue numbers individually and without backticks, e.g. #123 for this repo and 42wim/matterircd#1290 for cross-repo PRs — never wrapped in backticks and never as a range — so GitHub auto-links every real PR; conversely, wrap non-PR `#N` references such as audit/checklist item numbers in backticks, e.g. `` `#4` ``, so GitHub does not accidentally auto-link them) followed by a `### Changes` subsection with a numbered list of changes using bolded titles and affected file names in backticks (e.g., ``1. **Short title (`file.go`):** what changed and why.``).
   - `## Risks & Potential Regressions`: risk level (e.g., Very Low / Low / Medium / High) and concrete potential fallout, edge cases, or behavioral changes reviewers should watch for.
   - `## Verification`: bulleted list of tests, linters (`golangci-lint`, `go test -race`), and checks run.
+  - `## Notes for Reviewers`: related downstream/upstream PRs (referenced bare as `owner/repo#num`, e.g. 42wim/matterircd#1290, without backticks so GitHub auto-links them), `whatsmeow`/API compatibility notes, follow-up work, or anything else reviewers should know.
 
 ## Workspace & File Access Rules (Strict)
 
@@ -39,14 +41,14 @@
   - Ensure goroutines terminate cleanly on connection drops or context cancellation; never leak goroutines or leave channels unbuffered if blocking is fatal.
   - Prevent time-of-check to time-of-use (TOCTOU) race conditions on shared state, session maps, and channel metadata.
   - Verify that changes do not introduce regressions into daemon connection loops.
-- Serialization: Prefer `json.Unmarshal([]byte)` over `json.NewDecoder(strings.NewReader())`
+- Serialization: Prefer `json.Unmarshal([]byte)` over `json.NewDecoder(strings.NewReader())`.
 - Comments: Document only intent, invariants, protocol quirks, and non-obvious constraints. Do not restate obvious code.
 - Consistency: Match the existing package conventions for naming, options, error handling, and method signatures.
 
 ## matterclient Consistency
 
-- [matterclient](https://github.com/matterbridge/matterclient) is the primary reference implementation, with [msteamsclient](https://github.com/matterbridge/msteamsclient), [matrixclient](https://github.com/matterbridge/matrixclient), [slackclient](https://github.com/matterbridge/slackclient), and [rocketchatclient](https://github.com/matterbridge/rocketchatclient) as secondary references. `whatsappclient` should mirror `matterclient`'s public API, semantics, logging levels (e.g. `SetLogLevel` / `SetLogAPICalls`, where `"warn"` shows API calls), and naming as closely as possible.
-- Before changing or adding behaviour, check how matterclient does it and follow it unless the Signal protocol requires otherwise; document any deliberate difference in a comment.
+- [matterclient](https://github.com/matterbridge/matterclient) is the primary reference implementation, with [msteamsclient](https://github.com/matterbridge/msteamsclient), [matrixclient](https://github.com/matterbridge/matrixclient), [slackclient](https://github.com/matterbridge/slackclient), [rocketchatclient](https://github.com/matterbridge/rocketchatclient), [googlechatclient](https://github.com/matterbridge/googlechatclient), and [signalclient](https://github.com/matterbridge/signalclient) as secondary references. `whatsappclient` should mirror `matterclient`'s public API, semantics, logging levels (e.g. `SetLogLevel` / `SetLogAPICalls`, where `"warn"` shows API calls), and naming as closely as possible.
+- Before changing or adding behaviour, check how matterclient does it and follow it unless the WhatsApp protocol requires otherwise; document any deliberate difference in a comment.
 - Consumers (e.g. matterircd `bridge/whatsapp` vs `bridge/mattermost`) should be able to treat both clients the same way, so fix differences here rather than working around them downstream.
 
 ## When Reviewing Pull Requests
