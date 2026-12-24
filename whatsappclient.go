@@ -294,6 +294,8 @@ func (c *Client) Login(ctx context.Context) error {
 		return ctxErr
 	}
 
+	go c.runSuspendWatchdog(loginCtx, wa)
+
 	return nil
 }
 
