@@ -43,44 +43,11 @@ func (c *Client) runSuspendWatchdogLoop(ctx context.Context, wa *whatsmeow.Clien
 }
 
 func (c *Client) handleSuspendResume(ctx context.Context, wa *whatsmeow.Client, wallDelta time.Duration) {
-	if ctx.Err() != nil || !c.connected.Load() {
+	if ctx.Err() != nil {
 		return
 	}
 
-	if !c.keepAliveResetInFlight.CompareAndSwap(false, true) {
-		return
-	}
-
-	c.RLock()
-	stillCurrent := wa == nil || c.wa == wa
-	resetFn := c.resetConnectionFunc
-	c.RUnlock()
-
-	if !stillCurrent {
-		c.keepAliveResetInFlight.Store(false)
-
-		return
-	}
-
-	if resetFn == nil {
-		if wa == nil {
-			c.keepAliveResetInFlight.Store(false)
-
-			return
-		}
-
-		resetFn = wa.ResetConnection
-	}
-
-	c.logger.Warnf("WhatsApp wall-clock jump detected (%s, system suspend/resume); forcing reconnect", wallDelta.Round(time.Second))
-
-	go func() {
-		if ctx.Err() != nil || !c.connected.Load() {
-			c.keepAliveResetInFlight.Store(false)
-
-			return
-		}
-
-		resetFn()
-	}()
+	c.triggerConnectionReset(ctx, wa, func() {
+		c.logger.Warnf("WhatsApp wall-clock jump detected (%s, system suspend/resume); forcing reconnect", wallDelta.Round(time.Second))
+	})
 }

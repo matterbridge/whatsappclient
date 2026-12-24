@@ -86,6 +86,7 @@ type Client struct {
 	presencePending        atomic.Bool
 	fullSyncContactsDirty  atomic.Bool
 	keepAliveResetInFlight atomic.Bool
+	connectGen             atomic.Uint64
 
 	wa                  *whatsmeow.Client
 	handlerID           uint32
@@ -391,6 +392,7 @@ func (c *Client) takeSessionResourcesLocked() sessionResources {
 		lock:        c.lock,
 	}
 
+	c.connectGen.Add(1)
 	c.connected.Store(false)
 	c.initialConnected.Store(false)
 	c.keepAliveResetInFlight.Store(false)
@@ -591,7 +593,7 @@ func (c *Client) Ping(ctx context.Context) error {
 }
 
 func (c *Client) handleAutoReconnectError(ctx context.Context, wa *whatsmeow.Client, err error) bool {
-	if ctx != nil && ctx.Err() != nil {
+	if (ctx != nil && ctx.Err() != nil) || errors.Is(err, store.ErrDeviceDeleted) {
 		return false
 	}
 
@@ -605,6 +607,60 @@ func (c *Client) handleAutoReconnectError(ctx context.Context, wa *whatsmeow.Cli
 	}
 
 	return true
+}
+
+func (c *Client) triggerConnectionReset(ctx context.Context, expectedWA *whatsmeow.Client, logReason func()) {
+	if ctx.Err() != nil || !c.connected.Load() {
+		return
+	}
+
+	gen := c.connectGen.Load()
+
+	if !c.keepAliveResetInFlight.CompareAndSwap(false, true) {
+		return
+	}
+
+	c.RLock()
+	wa := c.wa
+	resetFn := c.resetConnectionFunc
+	c.RUnlock()
+
+	stillCurrent := expectedWA == nil || wa == expectedWA
+	if ctx.Err() != nil || !stillCurrent {
+		c.keepAliveResetInFlight.Store(false)
+
+		return
+	}
+
+	if resetFn == nil {
+		if wa == nil {
+			c.keepAliveResetInFlight.Store(false)
+
+			return
+		}
+
+		resetFn = wa.ResetConnection
+	}
+
+	if logReason != nil {
+		logReason()
+	}
+
+	go c.runConnectionReset(ctx, gen, resetFn)
+}
+
+func (c *Client) runConnectionReset(ctx context.Context, gen uint64, resetFn func()) {
+	if c.connectGen.Load() != gen {
+		return
+	}
+
+	if ctx.Err() != nil || !c.connected.Load() {
+		c.keepAliveResetInFlight.Store(false)
+
+		return
+	}
+
+	resetFn()
 }
 
 func (c *Client) openStore(ctx context.Context, statePath string) (*sql.DB, *sqlstore.Container, error) {

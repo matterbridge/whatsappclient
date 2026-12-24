@@ -110,6 +110,7 @@ func (c *Client) handleConnectionEvent(rawEvt any) bool {
 }
 
 func (c *Client) handleConnectedEvent() {
+	c.connectGen.Add(1)
 	c.connected.Store(true)
 	c.initialConnected.Store(true)
 	c.keepAliveResetInFlight.Store(false)
@@ -142,48 +143,22 @@ func (c *Client) handleKeepAliveTimeout(evt *events.KeepAliveTimeout) {
 		return
 	}
 
-	if !c.keepAliveResetInFlight.CompareAndSwap(false, true) {
-		return
-	}
-
 	c.RLock()
 	ctx := c.Ctx
-	wa := c.wa
-	resetFn := c.resetConnectionFunc
 	c.RUnlock()
 
-	if ctx == nil || ctx.Err() != nil {
-		c.keepAliveResetInFlight.Store(false)
-
+	if ctx == nil {
 		return
 	}
 
-	if resetFn == nil {
-		if wa == nil {
-			c.keepAliveResetInFlight.Store(false)
-
-			return
+	c.triggerConnectionReset(ctx, nil, func() {
+		if !evt.LastSuccess.IsZero() {
+			c.logger.Warnf("WhatsApp keepalive timed out %d consecutive times (last success %s ago); forcing reconnect",
+				evt.ErrorCount, time.Since(evt.LastSuccess).Round(time.Second))
+		} else {
+			c.logger.Warnf("WhatsApp keepalive timed out %d consecutive times; forcing reconnect", evt.ErrorCount)
 		}
-
-		resetFn = wa.ResetConnection
-	}
-
-	if !evt.LastSuccess.IsZero() {
-		c.logger.Warnf("WhatsApp keepalive timed out %d consecutive times (last success %s ago); forcing reconnect",
-			evt.ErrorCount, time.Since(evt.LastSuccess).Round(time.Second))
-	} else {
-		c.logger.Warnf("WhatsApp keepalive timed out %d consecutive times; forcing reconnect", evt.ErrorCount)
-	}
-
-	go func() {
-		if ctx.Err() != nil || !c.connected.Load() {
-			c.keepAliveResetInFlight.Store(false)
-
-			return
-		}
-
-		resetFn()
-	}()
+	})
 }
 
 func (c *Client) announcePresenceAsync() {
