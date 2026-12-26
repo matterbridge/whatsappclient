@@ -10,7 +10,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waE2E"
 )
 
-func TestExtractMediaContentAndDownloadAttachment(t *testing.T) {
+func TestExtractMediaContentAttachments(t *testing.T) {
 	mediaKey := []byte("media-key-32-bytes-0123456789abc")
 	sha := []byte("plain-sha256")
 	encSHA := []byte("enc-sha256")
@@ -119,12 +119,8 @@ func TestExtractMediaContentAndDownloadAttachment(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			capText, atts, _ := extractMediaContent(tc.msg)
-			if capText != tc.wantCap {
-				t.Fatalf("caption = %q, want %q", capText, tc.wantCap)
-			}
-
-			if len(atts) != 1 {
-				t.Fatalf("expected 1 attachment, got %d", len(atts))
+			if capText != tc.wantCap || len(atts) != 1 {
+				t.Fatalf("extractMediaContent() = (%q, len=%d), want (%q, 1)", capText, len(atts), tc.wantCap)
 			}
 
 			att := atts[0]
@@ -143,7 +139,7 @@ func TestExtractMediaContentAndDownloadAttachment(t *testing.T) {
 			wantPayload := []byte("payload-" + tc.name)
 			c.downloadAttachmentFunc = func(_ context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error) {
 				if !bytes.Equal(msg.GetMediaKey(), mediaKey) || !bytes.Equal(msg.GetFileSHA256(), sha) || !bytes.Equal(msg.GetFileEncSHA256(), encSHA) {
-					t.Fatalf("unexpected media handle fields")
+					t.Fatal("unexpected media handle fields")
 				}
 
 				return wantPayload, nil
@@ -159,30 +155,77 @@ func TestExtractMediaContentAndDownloadAttachment(t *testing.T) {
 			}
 		})
 	}
+}
 
-	// Attachment without DirectPath is not downloadable.
-	_, attsNoPath, _ := extractMediaContent(&waE2E.Message{
-		ImageMessage: &waE2E.ImageMessage{Mimetype: new("image/png")},
-	})
-	if len(attsNoPath) != 1 || attsNoPath[0].Downloadable() {
-		t.Fatalf("expected attachment without DirectPath not to be downloadable: %+v", attsNoPath)
+func TestDownloadAttachmentErrorsAndIsolation(t *testing.T) {
+	c := New(Credentials{})
+
+	// Attachment without DirectPath or without leading '/' is not downloadable.
+	for _, path := range []string{"", "relative/path"} {
+		_, atts, _ := extractMediaContent(&waE2E.Message{
+			ImageMessage: &waE2E.ImageMessage{
+				Mimetype:   new("image/png"),
+				DirectPath: new(path),
+			},
+		})
+		if len(atts) != 1 || atts[0].Downloadable() {
+			t.Fatalf("expected DirectPath=%q not to be downloadable: %+v", path, atts)
+		}
+
+		_, err := c.DownloadAttachment(context.Background(), atts[0])
+		if !errors.Is(err, ErrAttachmentNotDownloadable) {
+			t.Fatalf("DirectPath=%q: expected ErrAttachmentNotDownloadable, got %v", path, err)
+		}
 	}
 
-	_, err := c.DownloadAttachment(context.Background(), attsNoPath[0])
-	if !errors.Is(err, ErrAttachmentNotDownloadable) {
-		t.Fatalf("expected ErrAttachmentNotDownloadable, got %v", err)
+	// Mutating source protobuf slices after extraction does not affect retained handle.
+	srcKey := []byte("media-key-32-bytes-0123456789abc")
+	srcSHA := []byte("plain-sha256")
+	srcEnc := []byte("enc-sha256")
+	imgMsg := &waE2E.Message{
+		ImageMessage: &waE2E.ImageMessage{
+			Mimetype:      new("image/jpeg"),
+			DirectPath:    new("/v/t62.7118-24/clone-check"),
+			MediaKey:      srcKey,
+			FileSHA256:    srcSHA,
+			FileEncSHA256: srcEnc,
+		},
+	}
+
+	_, validAtts, _ := extractMediaContent(imgMsg)
+	srcKey[0] = 'X'
+	srcSHA[0] = 'Y'
+	srcEnc[0] = 'Z'
+
+	if validAtts[0].ref.handle.GetMediaKey()[0] == 'X' ||
+		validAtts[0].ref.handle.GetFileSHA256()[0] == 'Y' ||
+		validAtts[0].ref.handle.GetFileEncSHA256()[0] == 'Z' {
+		t.Fatal("expected retained media handle slices to be isolated from source protobuf")
 	}
 
 	// Logged-out / nil wa rejects downloads.
-	c.downloadAttachmentFunc = nil
-	_, validAtts, _ := extractMediaContent(cases[0].msg)
-
-	_, err = c.DownloadAttachment(context.Background(), validAtts[0])
+	_, err := c.DownloadAttachment(context.Background(), validAtts[0])
 	if err == nil {
 		t.Fatal("expected error when client is not logged in")
 	}
 
+	// Session context cancellation cancels in-flight downloads.
+	sessionCtx, sessionCancel := context.WithCancel(context.Background())
+	c.Ctx = sessionCtx
+	c.downloadAttachmentFunc = func(ctx context.Context, _ whatsmeow.DownloadableMessage) ([]byte, error) {
+		sessionCancel()
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+
+	_, err = c.DownloadAttachment(context.Background(), validAtts[0])
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on session cancellation, got %v", err)
+	}
+
 	// Closing client rejects downloads even with hook.
+	c.Ctx = nil
 	c.downloadAttachmentFunc = func(context.Context, whatsmeow.DownloadableMessage) ([]byte, error) {
 		return []byte("nope"), nil
 	}

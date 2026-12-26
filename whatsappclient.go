@@ -94,11 +94,11 @@ type Client struct {
 	watchdogResetSeq       atomic.Uint64
 	watchdogClock          func() time.Time
 
-	wa                  *whatsmeow.Client
-	handlerID           uint32
-	container           *sqlstore.Container
-	rawDB               *sql.DB
-	lock                *sessionLock
+	wa                     *whatsmeow.Client
+	handlerID              uint32
+	container              *sqlstore.Container
+	rawDB                  *sql.DB
+	lock                   *sessionLock
 	keepAliveFunc          func(ctx context.Context) (bool, bool)
 	resetConnectionFunc    func()
 	downloadAttachmentFunc func(ctx context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strings"
 
 	"go.mau.fi/whatsmeow"
 )
@@ -27,11 +28,11 @@ type attachmentRef struct {
 }
 
 func (r attachmentRef) valid() bool {
-	return r.handle != nil && r.handle.directPath != "" && r.handle.mediaType != ""
+	return r.handle != nil && strings.HasPrefix(r.handle.directPath, "/") && r.handle.mediaType != ""
 }
 
 func newAttachmentRef(msg whatsmeow.DownloadableMessage, mediaType whatsmeow.MediaType) attachmentRef {
-	if msg == nil || msg.GetDirectPath() == "" || mediaType == "" {
+	if msg == nil || !strings.HasPrefix(msg.GetDirectPath(), "/") || mediaType == "" {
 		return attachmentRef{}
 	}
 
@@ -54,18 +55,26 @@ func (c *Client) DownloadAttachment(ctx context.Context, att Attachment) ([]byte
 		return nil, ErrAttachmentNotDownloadable
 	}
 
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
 	c.RLock()
 	wa := c.wa
 	dlFn := c.downloadAttachmentFunc
+	sessionCtx := c.Ctx
 	closing := c.closing.Load()
 	c.RUnlock()
 
 	if closing {
 		return nil, errors.New("whatsappclient: client is logged out")
+	}
+
+	if sessionCtx != nil {
+		var cancel context.CancelFunc
+
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+
+		// Propagate session logout cancellation from c.Ctx onto the caller's context.
+		stop := context.AfterFunc(sessionCtx, cancel) //nolint:contextcheck
+		defer stop()
 	}
 
 	if dlFn != nil {
