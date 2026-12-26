@@ -99,8 +99,9 @@ type Client struct {
 	container           *sqlstore.Container
 	rawDB               *sql.DB
 	lock                *sessionLock
-	keepAliveFunc       func(ctx context.Context) (bool, bool)
-	resetConnectionFunc func()
+	keepAliveFunc          func(ctx context.Context) (bool, bool)
+	resetConnectionFunc    func()
+	downloadAttachmentFunc func(ctx context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error)
 
 	sentCache     *lru.Cache[string, struct{}]
 	emittedPosted *lru.Cache[string, struct{}]
