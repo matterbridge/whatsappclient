@@ -18,13 +18,15 @@ func TestRunConnectionResetClearsStaleTokenWithoutClobberingNewGen(t *testing.T)
 		resetCalls.Add(1)
 	}
 
-	// Case 1: Stale gen=1 won CAS(0, 2) after connectGen advanced to 2;
-	// runConnectionReset must release token=2 so gen=2 resets are NOT wedged.
+	// Case 1: Stale gen=1 holds token=2 after connectGen advanced to 2;
+	// runConnectionReset must release both keepAliveResetInFlight and resetInFlightGen
+	// so gen=2 resets are NOT wedged.
+	c.keepAliveResetInFlight.Store(true)
 	c.resetInFlightGen.Store(2)
 	c.runConnectionReset(t.Context(), 1, c.resetConnectionFunc)
 
-	if got := c.resetInFlightGen.Load(); got != 0 {
-		t.Fatalf("expected stale reset token to clear to 0, got %d", got)
+	if c.keepAliveResetInFlight.Load() || c.resetInFlightGen.Load() != 0 {
+		t.Fatalf("expected stale reset state to clear, got inFlight=%v token=%d", c.keepAliveResetInFlight.Load(), c.resetInFlightGen.Load())
 	}
 
 	if got := resetCalls.Load(); got != 0 {
@@ -46,14 +48,16 @@ func TestRunConnectionResetClearsStaleTokenWithoutClobberingNewGen(t *testing.T)
 		t.Fatal("expected gen=2 reset to invoke resetFn after stale token cleared")
 	}
 
-	// Case 2: Stale gen=1 exiting while gen=2 already holds token=3 must NOT clobber token=3.
+	// Case 2: Stale gen=1 exiting while gen=2 already holds token=3 (or manual guard)
+	// must NOT clobber keepAliveResetInFlight or token=3.
+	c.keepAliveResetInFlight.Store(true)
 	c.resetInFlightGen.Store(3)
 	c.runConnectionReset(t.Context(), 1, func() {
 		t.Error("stale gen=1 must not call resetFn")
 	})
 
-	if got := c.resetInFlightGen.Load(); got != 3 {
-		t.Fatalf("expected current gen=2 token 3 to remain intact, got %d", got)
+	if !c.keepAliveResetInFlight.Load() || c.resetInFlightGen.Load() != 3 {
+		t.Fatalf("expected gen=2 reset state to remain intact, got inFlight=%v token=%d", c.keepAliveResetInFlight.Load(), c.resetInFlightGen.Load())
 	}
 }
 
