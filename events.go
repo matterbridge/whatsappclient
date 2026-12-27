@@ -255,12 +255,12 @@ func (c *Client) handleMessageEvent(evt *events.Message) {
 		return
 	}
 
-	text, attachments, ci := extractMessageContent(evt.Message)
+	text, attachments, ci, motionParentID := c.extractIncomingMessageContent(evt.Info.ID, evt.Message, evt.RawMessage)
 	if text == "" && len(attachments) == 0 {
 		return
 	}
 
-	post := c.buildChatMessage(ctx, evt, chatJID, senderJID, isSelfNote, text, attachments, ci)
+	post := c.buildChatMessage(ctx, evt, chatJID, senderJID, isSelfNote, text, attachments, ci, motionParentID)
 	c.msgCache.Add(sentKey, post)
 	c.authorCache.Add(sentKey, post.SenderJID)
 
@@ -365,8 +365,24 @@ func (c *Client) buildChatMessage(
 	text string,
 	attachments []Attachment,
 	ci *waE2E.ContextInfo,
+	motionParentID string,
 ) *ChatMessage {
 	mentions, normText := c.extractMentions(ctx, ci, text)
+	quote := c.extractQuote(ctx, ci)
+
+	if quote == nil && motionParentID != "" {
+		quote = &Quote{
+			ID:        motionParentID,
+			AuthorJID: senderJID.String(),
+		}
+	}
+
+	expiresIn := ci.GetExpiration()
+	if expiresIn == 0 && motionParentID != "" {
+		if parent, ok := c.msgCache.Peek(chatJID.String() + ":" + motionParentID); ok && parent != nil {
+			expiresIn = parent.ExpiresInSeconds
+		}
+	}
 
 	return &ChatMessage{
 		ID:               evt.Info.ID,
@@ -378,8 +394,8 @@ func (c *Client) buildChatMessage(
 		Text:             normText,
 		Attachments:      attachments,
 		Mentions:         mentions,
-		Quote:            c.extractQuote(ctx, ci),
-		ExpiresInSeconds: ci.GetExpiration(),
+		Quote:            quote,
+		ExpiresInSeconds: expiresIn,
 	}
 }
 
@@ -932,6 +948,88 @@ func unwrapMessageContainer(msg *waE2E.Message) *waE2E.Message {
 	}
 
 	return msg
+}
+
+func extractMessageAssociation(msg, rawMsg *waE2E.Message) *waE2E.MessageAssociation {
+	if assoc := msg.GetMessageContextInfo().GetMessageAssociation(); assoc != nil {
+		return assoc
+	}
+
+	if assoc := rawMsg.GetMessageContextInfo().GetMessageAssociation(); assoc != nil {
+		return assoc
+	}
+
+	if child := msg.GetAssociatedChildMessage().GetMessage(); child != nil {
+		if assoc := child.GetMessageContextInfo().GetMessageAssociation(); assoc != nil {
+			return assoc
+		}
+	}
+
+	return nil
+}
+
+func isMotionPhotoChild(assoc *waE2E.MessageAssociation, msg *waE2E.Message) bool {
+	if assoc.GetAssociationType() == waE2E.MessageAssociation_MOTION_PHOTO {
+		return true
+	}
+
+	return msg.GetVideoMessage().GetContextInfo().GetPairedMediaType() == waE2E.ContextInfo_MOTION_PHOTO_CHILD
+}
+
+func applyMotionPhotoFilenames(atts []Attachment) {
+	for i := range atts {
+		if atts[i].Filename != "" {
+			continue
+		}
+
+		ct := strings.ToLower(strings.TrimSpace(atts[i].ContentType))
+		if ct == "" || strings.HasPrefix(ct, "video/mp4") {
+			atts[i].Filename = "motion-photo.mp4"
+		} else if strings.HasPrefix(ct, "video/") {
+			atts[i].Filename = "motion-photo"
+		}
+	}
+}
+
+func (c *Client) extractIncomingMessageContent(
+	msgID string,
+	msg, rawMsg *waE2E.Message,
+) (string, []Attachment, *waE2E.ContextInfo, string) {
+	if msg == nil {
+		return "", nil, nil, ""
+	}
+
+	msg = unwrapMessageContainer(msg)
+	assoc := extractMessageAssociation(msg, rawMsg)
+
+	if child := msg.GetAssociatedChildMessage().GetMessage(); child != nil {
+		child = unwrapMessageContainer(child)
+		if !isMotionPhotoChild(assoc, child) {
+			c.logger.Debugf("ignoring WhatsApp AssociatedChildMessage id=%s association=%s", msgID, assoc.GetAssociationType())
+
+			return "", nil, nil, ""
+		}
+
+		text, attachments, ci := extractMessageContent(child)
+		applyMotionPhotoFilenames(attachments)
+
+		parentID := assoc.GetParentMessageKey().GetID()
+		c.logger.Debugf("extracting WhatsApp motion photo child id=%s parent=%s", msgID, parentID)
+
+		return text, attachments, ci, parentID
+	}
+
+	text, attachments, ci := extractMessageContent(msg)
+	if isMotionPhotoChild(assoc, msg) {
+		applyMotionPhotoFilenames(attachments)
+
+		parentID := assoc.GetParentMessageKey().GetID()
+		c.logger.Debugf("extracting WhatsApp motion photo child id=%s parent=%s", msgID, parentID)
+
+		return text, attachments, ci, parentID
+	}
+
+	return text, attachments, ci, ""
 }
 
 func extractMessageContent(msg *waE2E.Message) (string, []Attachment, *waE2E.ContextInfo) {
