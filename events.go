@@ -368,21 +368,7 @@ func (c *Client) buildChatMessage(
 	motionParentID string,
 ) *ChatMessage {
 	mentions, normText := c.extractMentions(ctx, ci, text)
-	quote := c.extractQuote(ctx, ci)
-
-	if quote == nil && motionParentID != "" {
-		quote = &Quote{
-			ID:        motionParentID,
-			AuthorJID: senderJID.String(),
-		}
-	}
-
-	expiresIn := ci.GetExpiration()
-	if expiresIn == 0 && motionParentID != "" {
-		if parent, ok := c.msgCache.Peek(chatJID.String() + ":" + motionParentID); ok && parent != nil {
-			expiresIn = parent.ExpiresInSeconds
-		}
-	}
+	quote, expiresIn := c.applyMotionParentDefaults(chatJID, senderJID, motionParentID, c.extractQuote(ctx, ci), ci.GetExpiration())
 
 	return &ChatMessage{
 		ID:               evt.Info.ID,
@@ -397,6 +383,37 @@ func (c *Client) buildChatMessage(
 		Quote:            quote,
 		ExpiresInSeconds: expiresIn,
 	}
+}
+
+func (c *Client) applyMotionParentDefaults(
+	chatJID, senderJID types.JID,
+	motionParentID string,
+	quote *Quote,
+	expiresIn uint32,
+) (*Quote, uint32) {
+	if motionParentID == "" {
+		return quote, expiresIn
+	}
+
+	parent, _ := c.msgCache.Peek(chatJID.String() + ":" + motionParentID)
+
+	if quote == nil {
+		authorJID := senderJID.String()
+		if parent != nil && parent.SenderJID != "" {
+			authorJID = parent.SenderJID
+		}
+
+		quote = &Quote{
+			ID:        motionParentID,
+			AuthorJID: authorJID,
+		}
+	}
+
+	if expiresIn == 0 && parent != nil {
+		expiresIn = parent.ExpiresInSeconds
+	}
+
+	return quote, expiresIn
 }
 
 func (c *Client) handleSpecialMessage(ctx context.Context, evt *events.Message, chatJID, senderJID types.JID, isSelfNote bool) bool {
@@ -934,7 +951,13 @@ func (c *Client) cacheMessageSender(senderJID types.JID, senderLID, rawPushName 
 	})
 }
 
-func unwrapMessageContainer(msg *waE2E.Message) *waE2E.Message {
+const maxUnwrapDepth = 8
+
+func nextContainerMessage(msg *waE2E.Message) *waE2E.Message {
+	if dsm := msg.GetDeviceSentMessage().GetMessage(); dsm != nil {
+		return dsm
+	}
+
 	if ephem := msg.GetEphemeralMessage().GetMessage(); ephem != nil {
 		return ephem
 	}
@@ -947,25 +970,58 @@ func unwrapMessageContainer(msg *waE2E.Message) *waE2E.Message {
 		return vo2
 	}
 
-	return msg
-}
-
-func extractMessageAssociation(msg, rawMsg *waE2E.Message) *waE2E.MessageAssociation {
-	if assoc := msg.GetMessageContextInfo().GetMessageAssociation(); assoc != nil {
-		return assoc
-	}
-
-	if assoc := rawMsg.GetMessageContextInfo().GetMessageAssociation(); assoc != nil {
-		return assoc
-	}
-
-	if child := msg.GetAssociatedChildMessage().GetMessage(); child != nil {
-		if assoc := child.GetMessageContextInfo().GetMessageAssociation(); assoc != nil {
-			return assoc
-		}
+	if vo2Ext := msg.GetViewOnceMessageV2Extension().GetMessage(); vo2Ext != nil {
+		return vo2Ext
 	}
 
 	return nil
+}
+
+func unwrapMessageContainer(msg *waE2E.Message) *waE2E.Message {
+	for range maxUnwrapDepth {
+		next := nextContainerMessage(msg)
+		if next == nil || next == msg {
+			return msg
+		}
+
+		msg = next
+	}
+
+	return msg
+}
+
+func findMessageAssociation(root *waE2E.Message) *waE2E.MessageAssociation {
+	cur := root
+	for range maxUnwrapDepth {
+		if cur == nil {
+			return nil
+		}
+
+		if assoc := cur.GetMessageContextInfo().GetMessageAssociation(); assoc != nil {
+			return assoc
+		}
+
+		next := nextContainerMessage(cur)
+		if next == nil {
+			next = cur.GetAssociatedChildMessage().GetMessage()
+		}
+
+		if next == nil || next == cur {
+			return nil
+		}
+
+		cur = next
+	}
+
+	return nil
+}
+
+func extractMessageAssociation(msg, rawMsg *waE2E.Message) *waE2E.MessageAssociation {
+	if assoc := findMessageAssociation(msg); assoc != nil {
+		return assoc
+	}
+
+	return findMessageAssociation(rawMsg)
 }
 
 func isMotionPhotoChild(assoc *waE2E.MessageAssociation, msg *waE2E.Message) bool {
@@ -983,7 +1039,7 @@ func applyMotionPhotoFilenames(atts []Attachment) {
 		}
 
 		ct := strings.ToLower(strings.TrimSpace(atts[i].ContentType))
-		if ct == "" || strings.HasPrefix(ct, "video/mp4") {
+		if ct == "" || ct == "video/mp4" || strings.HasPrefix(ct, "video/mp4;") {
 			atts[i].Filename = "motion-photo.mp4"
 		} else if strings.HasPrefix(ct, "video/") {
 			atts[i].Filename = "motion-photo"

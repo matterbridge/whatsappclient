@@ -431,4 +431,70 @@ func TestMotionPhotoEdgeCasesAndNonMotionChildIgnored(t *testing.T) {
 	if text != "" || len(atts) != 0 || parentID != "" {
 		t.Fatalf("expected HD dual-upload child to be ignored, got text=%q atts=%+v parentID=%q", text, atts, parentID)
 	}
+
+	// Nested DeviceSentMessage -> EphemeralMessage (association on intermediate layer) -> AssociatedChildMessage -> EphemeralMessage -> VideoMessage.
+	innerChild := &waE2E.Message{
+		AssociatedChildMessage: &waE2E.FutureProofMessage{
+			Message: &waE2E.Message{
+				EphemeralMessage: &waE2E.FutureProofMessage{
+					Message: &waE2E.Message{
+						VideoMessage: &waE2E.VideoMessage{
+							Mimetype:   new("video/mp4; codecs=avc1.42E01E"),
+							FileLength: new(uint64(640 * 1024)),
+							DirectPath: new("/v/t62.7161-24/nested-motion"),
+							MediaKey:   bytes.Clone(mediaKey),
+						},
+					},
+				},
+			},
+		},
+	}
+	rawNested := &waE2E.Message{
+		DeviceSentMessage: &waE2E.DeviceSentMessage{
+			Message: &waE2E.Message{
+				MessageContextInfo: &waE2E.MessageContextInfo{
+					MessageAssociation: &waE2E.MessageAssociation{
+						AssociationType: waE2E.MessageAssociation_MOTION_PHOTO.Enum(),
+						ParentMessageKey: &waCommon.MessageKey{
+							ID: new("WA_NESTED_PARENT"),
+						},
+					},
+				},
+				EphemeralMessage: &waE2E.FutureProofMessage{
+					Message: innerChild,
+				},
+			},
+		},
+	}
+
+	_, nestedAtts, _, nestedParent := c.extractIncomingMessageContent("WA_NESTED_CHILD", innerChild, rawNested)
+	if len(nestedAtts) != 1 || nestedAtts[0].Filename != "motion-photo.mp4" || nestedParent != "WA_NESTED_PARENT" {
+		t.Fatalf("unexpected nested motion photo extraction: parent=%q atts=%+v", nestedParent, nestedAtts)
+	}
+
+	// Association inside AssociatedChildMessage.Message.MessageContextInfo is also detected.
+	innerAssocMsg := &waE2E.Message{
+		AssociatedChildMessage: &waE2E.FutureProofMessage{
+			Message: &waE2E.Message{
+				MessageContextInfo: &waE2E.MessageContextInfo{
+					MessageAssociation: &waE2E.MessageAssociation{
+						AssociationType: waE2E.MessageAssociation_MOTION_PHOTO.Enum(),
+						ParentMessageKey: &waCommon.MessageKey{
+							ID: new("WA_INNER_PARENT"),
+						},
+					},
+				},
+				VideoMessage: &waE2E.VideoMessage{
+					Mimetype:   new("video/mp4foo"),
+					DirectPath: new("/v/t62.7161-24/inner-assoc"),
+					MediaKey:   bytes.Clone(mediaKey),
+				},
+			},
+		},
+	}
+
+	_, innerAtts, _, innerParent := c.extractIncomingMessageContent("WA_INNER_CHILD", innerAssocMsg, innerAssocMsg)
+	if len(innerAtts) != 1 || innerAtts[0].Filename != "motion-photo" || innerParent != "WA_INNER_PARENT" {
+		t.Fatalf("unexpected inner-assoc motion photo extraction: parent=%q atts=%+v", innerParent, innerAtts)
+	}
 }
