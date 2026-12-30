@@ -566,6 +566,17 @@ func TestEditClampsLongerExpirationOnEmittedEvent(t *testing.T) {
 	}
 }
 
+func TestEditWithFutureSkewedTimestampPreservesTTL(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	futureTS := now.Add(10 * time.Second)
+	expiresAt := now.Add(60 * time.Second)
+
+	got := expirySecondsRelativeTo(expiresAt, futureTS.UnixMilli(), now)
+	if got != 60 {
+		t.Fatalf("expected future-skewed timestamp clamped to now (60s), got %d", got)
+	}
+}
+
 func TestCacheMessageSenderConcurrentPushNameSingleEmit(t *testing.T) {
 	c := New(Credentials{})
 	c.User = &User{JID: "15550000001@s.whatsapp.net", Me: true}

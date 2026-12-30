@@ -90,6 +90,23 @@ func (c *Client) resolveUserJID(userID string) (types.JID, string, bool) {
 	return nonAD, nonAD.String(), true
 }
 
+func (c *Client) sessionClosed(sessionDone <-chan struct{}) bool {
+	if c.closing.Load() {
+		return true
+	}
+
+	if sessionDone == nil {
+		return false
+	}
+
+	select {
+	case <-sessionDone:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Client) canFetchWhatsAppLocked(hasHook bool) bool {
 	if hasHook {
 		return true
@@ -102,15 +119,15 @@ func (c *Client) canFetchWhatsAppLocked(hasHook bool) bool {
 	return c.wa != nil && c.wa.IsConnected()
 }
 
-func (c *Client) withBoundedSessionCtx(ctx, sessionCtx context.Context) (context.Context, context.CancelFunc) {
+func (c *Client) withBoundedSessionCtx(ctx, sessionCtx context.Context) (context.Context, <-chan struct{}, context.CancelFunc) {
 	fetchCtx, cancel := context.WithTimeout(ctx, whoisFetchTimeout)
 	if sessionCtx == nil {
-		return fetchCtx, cancel
+		return fetchCtx, nil, cancel
 	}
 
 	stop := context.AfterFunc(sessionCtx, cancel)
 
-	return fetchCtx, func() {
+	return fetchCtx, sessionCtx.Done(), func() {
 		stop()
 		cancel()
 	}
@@ -242,7 +259,7 @@ func (c *Client) finishAvatarFlight(flight *avatarFlight, url string) string {
 
 func (c *Client) cachedAvatarURL(key string) string {
 	c.Users.mu.RLock()
-	url := c.Users.avatarURL[key]
+	url := c.Users.avatarURL[c.Users.resolveJIDLocked(key)]
 	c.Users.mu.RUnlock()
 
 	return url
@@ -260,7 +277,7 @@ func (c *Client) executeAvatarFetch(ctx context.Context, nonAD types.JID, key st
 		return c.finishAvatarFlight(flight, c.cachedAvatarURL(key))
 	}
 
-	fetchCtx, cancel := c.withBoundedSessionCtx(ctx, sessionCtx)
+	fetchCtx, sessionDone, cancel := c.withBoundedSessionCtx(ctx, sessionCtx)
 	defer cancel()
 
 	start := time.Now()
@@ -282,7 +299,7 @@ func (c *Client) executeAvatarFetch(ctx context.Context, nonAD types.JID, key st
 		return c.cachedAvatarURL(key)
 	}
 
-	if c.closing.Load() || (sessionCtx != nil && sessionCtx.Err() != nil) {
+	if c.sessionClosed(sessionDone) {
 		return c.finishAvatarFlight(flight, c.cachedAvatarURL(key))
 	}
 
@@ -292,29 +309,29 @@ func (c *Client) executeAvatarFetch(ctx context.Context, nonAD types.JID, key st
 			url = info.URL
 		}
 
-		c.storeAvatarResult(key, url, whoisCacheTTL, true)
+		c.storeAvatarResult(sessionDone, key, url, whoisCacheTTL, true)
 
 		return c.finishAvatarFlight(flight, url)
 	}
 
 	if errors.Is(err, whatsmeow.ErrProfilePictureNotSet) || errors.Is(err, whatsmeow.ErrProfilePictureUnauthorized) {
-		c.storeAvatarResult(key, "", whoisCacheTTL, true)
+		c.storeAvatarResult(sessionDone, key, "", whoisCacheTTL, true)
 
 		return c.finishAvatarFlight(flight, "")
 	}
 
-	c.storeAvatarResult(key, "", whoisErrorCooldown, false)
+	c.storeAvatarResult(sessionDone, key, "", whoisErrorCooldown, false)
 
 	return c.finishAvatarFlight(flight, c.cachedAvatarURL(key))
 }
 
-func (c *Client) storeAvatarResult(key, url string, ttl time.Duration, replaceURL bool) {
+func (c *Client) storeAvatarResult(sessionDone <-chan struct{}, key, url string, ttl time.Duration, replaceURL bool) {
 	now := time.Now()
 
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
 
-	if c.closing.Load() {
+	if c.sessionClosed(sessionDone) {
 		return
 	}
 
@@ -438,7 +455,7 @@ func (c *Client) executeUserInfoFetch(ctx context.Context, nonAD types.JID, key 
 		return c.finishUserInfoFlight(flight, c.Users.Get(key))
 	}
 
-	fetchCtx, cancel := c.withBoundedSessionCtx(ctx, sessionCtx)
+	fetchCtx, sessionDone, cancel := c.withBoundedSessionCtx(ctx, sessionCtx)
 	defer cancel()
 
 	start := time.Now()
@@ -460,22 +477,22 @@ func (c *Client) executeUserInfoFetch(ctx context.Context, nonAD types.JID, key 
 		return c.Users.Get(key)
 	}
 
-	if c.closing.Load() || (sessionCtx != nil && sessionCtx.Err() != nil) {
+	if c.sessionClosed(sessionDone) {
 		return c.finishUserInfoFlight(flight, c.Users.Get(key))
 	}
 
 	if err == nil {
 		info, found := lookupFetchedUserInfo(resp, nonAD)
 		if found {
-			return c.finishUserInfoFlight(flight, c.applyFetchedUserInfo(nonAD, key, info))
+			return c.finishUserInfoFlight(flight, c.applyFetchedUserInfo(sessionDone, nonAD, key, info))
 		}
 
-		c.stampInfoCacheUntil(key, whoisCacheTTL)
+		c.stampInfoCacheUntil(sessionDone, key, whoisCacheTTL)
 
 		return c.finishUserInfoFlight(flight, c.Users.Get(key))
 	}
 
-	c.stampInfoCacheUntil(key, whoisErrorCooldown)
+	c.stampInfoCacheUntil(sessionDone, key, whoisErrorCooldown)
 
 	return c.finishUserInfoFlight(flight, c.Users.Get(key))
 }
@@ -498,13 +515,13 @@ func lookupFetchedUserInfo(resp map[types.JID]types.UserInfo, nonAD types.JID) (
 	return types.UserInfo{}, false
 }
 
-func (c *Client) stampInfoCacheUntil(key string, ttl time.Duration) {
+func (c *Client) stampInfoCacheUntil(sessionDone <-chan struct{}, key string, ttl time.Duration) {
 	now := time.Now()
 
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
 
-	if c.closing.Load() {
+	if c.sessionClosed(sessionDone) {
 		return
 	}
 
@@ -551,14 +568,14 @@ func (c *Client) storeUserInfoLocked(key string, u User, now time.Time) *User {
 	return &out
 }
 
-func (c *Client) applyFetchedUserInfo(nonAD types.JID, key string, info types.UserInfo) *User {
+func (c *Client) applyFetchedUserInfo(sessionDone <-chan struct{}, nonAD types.JID, key string, info types.UserInfo) *User {
 	now := time.Now()
 	me := c.Me()
 
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
 
-	if c.closing.Load() {
+	if c.sessionClosed(sessionDone) {
 		return nil
 	}
 
@@ -706,7 +723,7 @@ func (c *Client) finishPresenceFlight(flight *presenceSubFlight, p *Presence) *P
 
 func (c *Client) cachedPresence(key string) *Presence {
 	c.Users.mu.RLock()
-	p := clonePresence(c.Users.presences[key])
+	p := clonePresence(c.Users.presences[c.Users.resolveJIDLocked(key)])
 	c.Users.mu.RUnlock()
 
 	return p
@@ -795,7 +812,7 @@ func (c *Client) executePresenceSubscribe(ctx context.Context, nonAD types.JID, 
 	waitCh := c.addPresenceWaiter(key)
 	defer c.removePresenceWaiter(key, waitCh)
 
-	subCtx, cancel := c.withBoundedSessionCtx(ctx, sessionCtx)
+	subCtx, sessionDone, cancel := c.withBoundedSessionCtx(ctx, sessionCtx)
 	defer cancel()
 
 	start := time.Now()
@@ -814,7 +831,7 @@ func (c *Client) executePresenceSubscribe(ctx context.Context, nonAD types.JID, 
 	}
 
 	if err != nil {
-		if !c.closing.Load() && (sessionCtx == nil || sessionCtx.Err() == nil) {
+		if !c.sessionClosed(sessionDone) {
 			c.stampPresenceSub(key, curGen, whoisErrorCooldown)
 		}
 

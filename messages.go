@@ -128,16 +128,16 @@ func expirySecondsRelativeTo(expiresAt time.Time, timestampMs int64, now time.Ti
 		return 0
 	}
 
-	var secs uint32
+	base := now
+
 	if timestampMs > 0 {
-		secs = remainingExpirySeconds(expiresAt, time.UnixMilli(timestampMs))
+		msgTime := time.UnixMilli(timestampMs)
+		if msgTime.Before(now) {
+			base = msgTime
+		}
 	}
 
-	if secs == 0 {
-		secs = max(remainingExpirySeconds(expiresAt, now), 1)
-	}
-
-	return secs
+	return max(remainingExpirySeconds(expiresAt, base), 1)
 }
 
 func mergeEditedChatMessage(existing, editPost *ChatMessage, targetID string, expiresAt, now time.Time) *ChatMessage {
