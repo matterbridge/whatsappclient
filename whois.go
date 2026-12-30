@@ -314,6 +314,12 @@ func (c *Client) storeAvatarResult(key, url string, ttl time.Duration, replaceUR
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
 
+	if c.closing.Load() {
+		return
+	}
+
+	key = c.Users.resolveJIDLocked(key)
+
 	if c.Users.avatarCacheUntil == nil {
 		c.Users.avatarCacheUntil = make(map[string]time.Time)
 	}
@@ -417,7 +423,7 @@ func (c *Client) finishUserInfoFlight(flight *userInfoFlight, u *User) *User {
 	flight.user = u
 	flight.completed = true
 
-	return u
+	return cloneUser(u)
 }
 
 func (c *Client) executeUserInfoFetch(ctx context.Context, nonAD types.JID, key string, flight *userInfoFlight) *User {
@@ -496,12 +502,19 @@ func (c *Client) stampInfoCacheUntil(key string, ttl time.Duration) {
 	now := time.Now()
 
 	c.Users.mu.Lock()
+	defer c.Users.mu.Unlock()
+
+	if c.closing.Load() {
+		return
+	}
+
+	key = c.Users.resolveJIDLocked(key)
+
 	if c.Users.infoCacheUntil == nil {
 		c.Users.infoCacheUntil = make(map[string]time.Time)
 	}
 
 	stampCacheUntilLocked(c.Users.infoCacheUntil, key, now, now.Add(ttl), nil)
-	c.Users.mu.Unlock()
 }
 
 func (c *Client) consolidateUserLIDLocked(u *User) {
@@ -515,12 +528,43 @@ func (c *Client) consolidateUserLIDLocked(u *User) {
 	}
 }
 
+func (c *Client) storeUserInfoLocked(key string, u User, now time.Time) *User {
+	cp := u
+	c.Users.users[key] = &cp
+
+	if cp.LID != "" && cp.LID != cp.JID {
+		c.Users.lidToJID[cp.LID] = cp.JID
+	}
+
+	if cp.PhoneNumber != "" {
+		c.Users.phoneToJID[normalizeDigits(cp.PhoneNumber)] = cp.JID
+	}
+
+	if c.Users.infoCacheUntil == nil {
+		c.Users.infoCacheUntil = make(map[string]time.Time)
+	}
+
+	stampCacheUntilLocked(c.Users.infoCacheUntil, key, now, now.Add(whoisCacheTTL), nil)
+
+	out := cp
+
+	return &out
+}
+
 func (c *Client) applyFetchedUserInfo(nonAD types.JID, key string, info types.UserInfo) *User {
 	now := time.Now()
 	me := c.Me()
 
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
+
+	if c.closing.Load() {
+		return nil
+	}
+
+	// Re-resolve key under Users.mu in case a concurrent message/contact sync
+	// consolidated a LID-only entry to its phone JID while GetUserInfo was in flight.
+	key = c.Users.resolveJIDLocked(key)
 
 	var u User
 	if existing := c.Users.users[key]; existing != nil {
@@ -552,26 +596,7 @@ func (c *Client) applyFetchedUserInfo(nonAD types.JID, key string, info types.Us
 	// Authoritatively replace About so clearing a WhatsApp About status is reflected.
 	u.About = strings.TrimSpace(info.Status)
 
-	cp := u
-	c.Users.users[key] = &cp
-
-	if cp.LID != "" {
-		c.Users.lidToJID[cp.LID] = cp.JID
-	}
-
-	if cp.PhoneNumber != "" {
-		c.Users.phoneToJID[normalizeDigits(cp.PhoneNumber)] = cp.JID
-	}
-
-	if c.Users.infoCacheUntil == nil {
-		c.Users.infoCacheUntil = make(map[string]time.Time)
-	}
-
-	stampCacheUntilLocked(c.Users.infoCacheUntil, key, now, now.Add(whoisCacheTTL), nil)
-
-	out := cp
-
-	return &out
+	return c.storeUserInfoLocked(key, u, now)
 }
 
 // StatusVerifiedAt returns the Unix timestamp (seconds) when userID's live presence
@@ -676,7 +701,7 @@ func (c *Client) finishPresenceFlight(flight *presenceSubFlight, p *Presence) *P
 	flight.presence = p
 	flight.completed = true
 
-	return p
+	return clonePresence(p)
 }
 
 func (c *Client) cachedPresence(key string) *Presence {
@@ -726,9 +751,11 @@ func (c *Client) stampPresenceSub(key string, gen uint64, ttl time.Duration) {
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
 
-	if !c.enablePresence.Load() || c.presenceGen.Load() != gen {
+	if c.closing.Load() || !c.enablePresence.Load() || c.presenceGen.Load() != gen {
 		return
 	}
+
+	key = c.Users.resolveJIDLocked(key)
 
 	if c.Users.presenceSubUntil == nil {
 		c.Users.presenceSubUntil = make(map[string]time.Time)
@@ -887,7 +914,7 @@ func (c *Client) handlePresenceEvent(evt *events.Presence) {
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
 
-	if !c.enablePresence.Load() || c.presenceGen.Load() != curGen {
+	if c.closing.Load() || !c.enablePresence.Load() || c.presenceGen.Load() != curGen {
 		return
 	}
 
@@ -935,6 +962,10 @@ func (c *Client) handlePictureEvent(evt *events.Picture) {
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
 
+	if c.closing.Load() {
+		return
+	}
+
 	key := c.Users.resolveJIDLocked(canon.String())
 	c.invalidateAvatarLocked(key, evt.Remove)
 
@@ -959,6 +990,10 @@ func (c *Client) handleUserAboutEvent(evt *events.UserAbout) {
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
 
+	if c.closing.Load() {
+		return
+	}
+
 	key := c.Users.resolveJIDLocked(canon.String())
 
 	var u User
@@ -981,22 +1016,7 @@ func (c *Client) handleUserAboutEvent(evt *events.UserAbout) {
 
 	u.About = strings.TrimSpace(evt.Status)
 
-	cp := u
-	c.Users.users[key] = &cp
-
-	if cp.LID != "" {
-		c.Users.lidToJID[cp.LID] = cp.JID
-	}
-
-	if cp.PhoneNumber != "" {
-		c.Users.phoneToJID[normalizeDigits(cp.PhoneNumber)] = cp.JID
-	}
-
-	if c.Users.infoCacheUntil == nil {
-		c.Users.infoCacheUntil = make(map[string]time.Time)
-	}
-
-	stampCacheUntilLocked(c.Users.infoCacheUntil, key, now, now.Add(whoisCacheTTL), nil)
+	_ = c.storeUserInfoLocked(key, u, now)
 }
 
 func (c *Client) resetPresenceState() {
