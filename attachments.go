@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"go.mau.fi/whatsmeow"
 )
@@ -269,9 +270,24 @@ func (c *Client) DownloadAttachmentMaxBytes(ctx context.Context, att Attachment,
 	ctx, guard, dlCancel := withAttachmentSizeGuard(ctx, maxBytes)
 	defer dlCancel()
 
+	var dlStart time.Time
+
+	hasBackend := dlFn != nil || wa != nil
+	if hasBackend {
+		dlStart = time.Now()
+	}
+
 	data, err := downloadWhatsAppHandle(ctx, wa, dlFn, att.ref.handle)
 	if (guard != nil && guard.exceeded.Load()) || errors.Is(err, ErrAttachmentTooLarge) {
+		if hasBackend {
+			c.logAPICall("DownloadAttachment", dlStart, ErrAttachmentTooLarge)
+		}
+
 		return nil, ErrAttachmentTooLarge
+	}
+
+	if hasBackend {
+		c.logAPICall("DownloadAttachment", dlStart, err)
 	}
 
 	if err != nil {

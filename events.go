@@ -772,11 +772,15 @@ func (c *Client) refreshGroupInfo(ctx context.Context, groupJID types.JID) *Grou
 		err error
 	)
 
+	start := time.Now()
+
 	if getFn != nil {
 		gi, err = getFn(reqCtx, groupJID)
 	} else {
 		gi, err = wa.GetGroupInfo(reqCtx, groupJID)
 	}
+
+	c.logAPICall("GetGroupInfo", start, err)
 
 	if err != nil || gi == nil || gi.IsParent {
 		return nil
