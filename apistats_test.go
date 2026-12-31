@@ -1,6 +1,7 @@
 package whatsappclient
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -109,23 +110,16 @@ func TestLogAndRetryAPICallRecordStats(t *testing.T) {
 	}
 }
 
-func TestDownloadAttachmentAndRefreshGroupInfoRecordStats(t *testing.T) {
+func TestDownloadAttachmentRecordsAPIStats(t *testing.T) {
 	c := New(Credentials{})
+
+	var apiLogBuf bytes.Buffer
+	c.rootAPILogger.SetOutput(&apiLogBuf)
 
 	// Non-downloadable attachment returns before network I/O and must not count.
 	_, err := c.DownloadAttachmentMaxBytes(t.Context(), Attachment{}, 1024)
 	if !errors.Is(err, ErrAttachmentNotDownloadable) {
 		t.Fatalf("expected ErrAttachmentNotDownloadable, got %v", err)
-	}
-
-	if got := c.APIStats(); got.Calls != 0 {
-		t.Fatalf("expected 0 calls on early rejection, got %+v", got)
-	}
-
-	c.downloadAttachmentFunc = func(_ context.Context, _ whatsmeow.DownloadableMessage) ([]byte, error) {
-		time.Sleep(2 * time.Millisecond)
-
-		return []byte("ok"), nil
 	}
 
 	att := Attachment{
@@ -136,10 +130,57 @@ func TestDownloadAttachmentAndRefreshGroupInfoRecordStats(t *testing.T) {
 		}},
 	}
 
+	// Not logged in (wa == nil && dlFn == nil) returns before network I/O and must not count.
+	_, err = c.DownloadAttachmentMaxBytes(t.Context(), att, 1024)
+	if err == nil {
+		t.Fatal("expected not-logged-in error")
+	}
+
+	if got := c.APIStats(); got.Calls != 0 {
+		t.Fatalf("expected 0 calls on early rejections, got %+v", got)
+	}
+
+	c.downloadAttachmentFunc = func(_ context.Context, _ whatsmeow.DownloadableMessage) ([]byte, error) {
+		time.Sleep(2 * time.Millisecond)
+
+		return []byte("ok"), nil
+	}
+
 	data, err := c.DownloadAttachmentMaxBytes(t.Context(), att, 1024)
 	if err != nil || string(data) != "ok" {
 		t.Fatalf("DownloadAttachmentMaxBytes = (%q, %v), want (\"ok\", nil)", data, err)
 	}
+
+	// Mid-stream local maxBytes abort counts as a completed CDN call (Errors == 0)
+	// and must not emit a default-level ERROR log.
+	c.downloadAttachmentFunc = func(ctx context.Context, _ whatsmeow.DownloadableMessage) ([]byte, error) {
+		if guard, ok := ctx.Value(attachmentSizeGuardKey{}).(*attachmentSizeGuard); ok && guard != nil {
+			guard.trip()
+		}
+
+		return nil, ErrAttachmentTooLarge
+	}
+
+	_, err = c.DownloadAttachmentMaxBytes(t.Context(), att, 1024)
+	if !errors.Is(err, ErrAttachmentTooLarge) {
+		t.Fatalf("expected ErrAttachmentTooLarge, got %v", err)
+	}
+
+	got := c.APIStats()
+	if got.Calls != 2 || got.Errors != 0 || got.TotalMs < 1 {
+		t.Fatalf("unexpected APIStats after downloads: %+v", got)
+	}
+
+	if apiLogBuf.Len() != 0 {
+		t.Fatalf("expected no default-level ERROR log on local size abort, got %q", apiLogBuf.String())
+	}
+}
+
+func TestRefreshGroupInfoRecordsAPIStats(t *testing.T) {
+	c := New(Credentials{})
+
+	var apiLogBuf bytes.Buffer
+	c.rootAPILogger.SetOutput(&apiLogBuf)
 
 	c.getGroupInfoFunc = func(_ context.Context, jid types.JID) (*types.GroupInfo, error) {
 		time.Sleep(2 * time.Millisecond)
@@ -152,9 +193,35 @@ func TestDownloadAttachmentAndRefreshGroupInfoRecordStats(t *testing.T) {
 		t.Fatalf("refreshGroupInfo = %+v, want Title=Test", g)
 	}
 
+	// Non-fatal background GetGroupInfo failure must count in APIStats.Errors
+	// without emitting a default-level ERROR log.
+	c.getGroupInfoFunc = func(_ context.Context, _ types.JID) (*types.GroupInfo, error) {
+		return nil, context.DeadlineExceeded
+	}
+
+	if failed := c.refreshGroupInfo(t.Context(), types.NewJID("12345", types.GroupServer)); failed != nil {
+		t.Fatalf("expected nil on failed refreshGroupInfo, got %+v", failed)
+	}
+
 	got := c.APIStats()
-	if got.Calls != 2 || got.Errors != 0 || got.TotalMs < 2 {
-		t.Fatalf("unexpected APIStats after download + refreshGroupInfo: %+v", got)
+	if got.Calls != 2 || got.Errors != 1 || got.TotalMs < 1 {
+		t.Fatalf("unexpected APIStats after refreshGroupInfo: %+v", got)
+	}
+
+	if apiLogBuf.Len() != 0 {
+		t.Fatalf("expected no default-level ERROR log on refreshGroupInfo failure, got %q", apiLogBuf.String())
+	}
+}
+
+func TestAPIStatsSubMillisecondAccumulation(t *testing.T) {
+	c := &Client{}
+	for range 5 {
+		c.recordAPICall(400*time.Microsecond, nil)
+	}
+
+	got := c.APIStats()
+	if got.Calls != 5 || got.TotalMs != 2 {
+		t.Fatalf("APIStats() = %+v, want Calls=5 TotalMs=2", got)
 	}
 }
 
