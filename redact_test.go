@@ -3,7 +3,9 @@ package whatsappclient
 import (
 	"bytes"
 	"errors"
+	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -145,10 +147,121 @@ func TestRedactPhoneJIDAndAPIErrors(t *testing.T) {
 		t.Fatalf("content level should redact phone prefix in cacheKey, got %q", got)
 	}
 
+	// Device-qualified AD-JID cache key must strip the whole JID including device suffix.
+	adJID := types.NewADJID("15551234567", 0, 2)
+	if got := c.redactCacheKey(adJID, "15551234567:2@s.whatsapp.net:MSG-2"); got != "[redacted]:MSG-2" {
+		t.Fatalf("content level corrupted AD-JID cacheKey, got %q", got)
+	}
+
+	// Legacy (@c.us) and hosted (@hosted) phone JIDs must also be redacted.
+	legacyJID := types.NewJID("15551234567", types.LegacyUserServer)
+	hostedJID := types.NewJID("15551234567", types.HostedServer)
+
+	if got := c.redactJID(legacyJID); got != redactedMarker {
+		t.Fatalf("content level leaked @c.us JID, got %q", got)
+	}
+
+	if got := c.redactJID(hostedJID); got != redactedMarker {
+		t.Fatalf("content level leaked @hosted JID, got %q", got)
+	}
+
+	if got := c.redactCacheKey(legacyJID, "15551234567@c.us:MSG-3"); got != "[redacted]:MSG-3" {
+		t.Fatalf("content level leaked @c.us cacheKey, got %q", got)
+	}
+
 	c.logAPICallOnly("GetUserInfo", 0, time.Now(), errors.New("no LID found for 15551234567@s.whatsapp.net"))
 
 	out := apiBuf.String()
 	if strings.Contains(out, "15551234567") || !strings.Contains(out, "[redacted,") {
 		t.Fatalf("content level should redact API error containing phone JID: %q", out)
 	}
+
+	// Nil-entry waLogrusAdapter must never panic.
+	nilAdapter := newWALogger(nil, "whatsmeow")
+	nilAdapter.Debugf("test %s", "val")
+	nilAdapter.Infof("test %s", "val")
+	nilAdapter.Warnf("test %s", "val")
+	nilAdapter.Errorf("test %s", "val")
+}
+
+func TestWhatsAppRedactionAllocations(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping allocation assertions in short mode")
+	}
+
+	c := New(Credentials{})
+	c.rootAPILogger.SetOutput(io.Discard)
+	c.rootAPILogger.SetLevel(logrus.ErrorLevel)
+	c.SetRedactMessageLogs("all")
+
+	start := time.Now()
+
+	allocs := testing.AllocsPerRun(100, func() {
+		c.logAPICallOnly("GetUserInfo", 0, start, nil)
+	})
+	if allocs != 0 {
+		t.Fatalf("disabled logAPICallOnly allocated %.1f times, want 0", allocs)
+	}
+
+	adapter := newWALoggerWithModule(c.apiLogger, "whatsmeow/Recv", &c.redactLogs)
+
+	allocs = testing.AllocsPerRun(100, func() {
+		adapter.Debugf("disabled message")
+	})
+	if allocs != 0 {
+		t.Fatalf("disabled waLogrusAdapter.Debugf allocated %.1f times, want 0", allocs)
+	}
+
+	// Non-node redacted line uses precomputed string (0 allocs).
+	allocs = testing.AllocsPerRun(100, func() {
+		_ = adapter.formatRedacted()
+	})
+	if allocs != 0 {
+		t.Fatalf("waLogrusAdapter.formatRedacted(non-node) allocated %.1f times, want 0", allocs)
+	}
+
+	node := &waBinary.Node{Tag: "message"}
+	nodeArgs := []any{node}
+
+	allocs = testing.AllocsPerRun(100, func() {
+		_ = adapter.formatRedacted(nodeArgs...)
+	})
+	if allocs > 1 {
+		t.Fatalf("waLogrusAdapter.formatRedacted(node) allocated %.1f times, want <= 1", allocs)
+	}
+
+	allocs = testing.AllocsPerRun(100, func() {
+		_ = redactPayloadBytes(98765)
+	})
+	if allocs > 1 {
+		t.Fatalf("redactPayloadBytes allocated %.1f times, want <= 1", allocs)
+	}
+}
+
+func TestWhatsAppSetRedactMessageLogsConcurrent(t *testing.T) {
+	c := New(Credentials{})
+	c.rootLogger.SetOutput(io.Discard)
+	c.rootAPILogger.SetOutput(io.Discard)
+	c.SetLogAPICalls("debug")
+
+	recv := newWALogger(c.apiLogger, "whatsmeow", &c.redactLogs).Sub("Recv")
+	node := &waBinary.Node{Tag: "message"}
+	levels := []string{"off", "content", "users", "all"}
+
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+
+		go func(id int) {
+			defer wg.Done()
+
+			for i := range 100 {
+				c.SetRedactMessageLogs(levels[(id+i)%len(levels)])
+				recv.Debugf("%s", node)
+				c.logAPICallOnly("GetUserInfo", 0, time.Now(), nil)
+			}
+		}(g)
+	}
+
+	wg.Wait()
 }

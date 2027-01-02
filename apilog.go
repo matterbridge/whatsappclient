@@ -45,9 +45,13 @@ func newLoggers() (*logrus.Logger, *logrus.Logger) {
 
 // waLogrusAdapter forwards whatsmeow waLog output into whatsappclient's API logrus logger.
 type waLogrusAdapter struct {
-	entry      *logrus.Entry
-	module     string
-	redactLogs *atomic.Int32
+	entry          *logrus.Entry
+	module         string
+	prefix         string
+	redactedLine   string
+	qrRedactedLine string
+	isQRChannel    bool
+	redactLogs     *atomic.Int32
 }
 
 func newWALogger(entry *logrus.Entry, module string, redactLogs ...*atomic.Int32) waLog.Logger {
@@ -56,10 +60,28 @@ func newWALogger(entry *logrus.Entry, module string, redactLogs ...*atomic.Int32
 		rl = redactLogs[0]
 	}
 
+	return newWALoggerWithModule(entry, module, rl)
+}
+
+func newWALoggerWithModule(entry *logrus.Entry, module string, redactLogs *atomic.Int32) *waLogrusAdapter {
+	prefix := ""
+	redactedLine := redactedMarker
+	qrRedactedLine := "Emitting QR code [redacted]"
+
+	if module != "" {
+		prefix = "[" + module + "] "
+		redactedLine = prefix + redactedMarker
+		qrRedactedLine = prefix + "Emitting QR code [redacted]"
+	}
+
 	return &waLogrusAdapter{
-		entry:      entry,
-		module:     module,
-		redactLogs: rl,
+		entry:          entry,
+		module:         module,
+		prefix:         prefix,
+		redactedLine:   redactedLine,
+		qrRedactedLine: qrRedactedLine,
+		isQRChannel:    strings.HasSuffix(module, "/QRChannel"),
+		redactLogs:     redactLogs,
 	}
 }
 
@@ -69,24 +91,28 @@ func (w *waLogrusAdapter) format(msg string, args ...any) string {
 	}
 
 	text := fmt.Sprintf(msg, args...)
-	if w.module != "" {
-		return "[" + w.module + "] " + text
+	if w.prefix != "" {
+		return w.prefix + text
 	}
 
 	return text
 }
 
 func (w *waLogrusAdapter) formatRedacted(args ...any) string {
-	body := redactedMarker
-	if tag := extractWANodeTag(args); tag != "" {
-		body = "<" + tag + "> " + redactedMarker
+	tag := extractWANodeTag(args)
+	if tag == "" {
+		return w.redactedLine
 	}
 
-	if w.module != "" {
-		return "[" + w.module + "] " + body
-	}
+	var b strings.Builder
+	b.Grow(len(w.prefix) + len(tag) + len("<> ") + len(redactedMarker))
+	b.WriteString(w.prefix)
+	b.WriteByte('<')
+	b.WriteString(tag)
+	b.WriteString("> ")
+	b.WriteString(redactedMarker)
 
-	return body
+	return b.String()
 }
 
 func extractWANodeTag(args []any) string {
@@ -107,7 +133,7 @@ func extractWANodeTag(args []any) string {
 }
 
 func (w *waLogrusAdapter) Errorf(msg string, args ...any) {
-	if !w.entry.Logger.IsLevelEnabled(logrus.ErrorLevel) {
+	if !entryEnabled(w.entry, logrus.ErrorLevel) {
 		return
 	}
 
@@ -115,7 +141,7 @@ func (w *waLogrusAdapter) Errorf(msg string, args ...any) {
 }
 
 func (w *waLogrusAdapter) Warnf(msg string, args ...any) {
-	if !w.entry.Logger.IsLevelEnabled(logrus.WarnLevel) {
+	if !entryEnabled(w.entry, logrus.WarnLevel) {
 		return
 	}
 
@@ -123,7 +149,7 @@ func (w *waLogrusAdapter) Warnf(msg string, args ...any) {
 }
 
 func (w *waLogrusAdapter) Infof(msg string, args ...any) {
-	if !w.entry.Logger.IsLevelEnabled(logrus.InfoLevel) {
+	if !entryEnabled(w.entry, logrus.InfoLevel) {
 		return
 	}
 
@@ -131,16 +157,12 @@ func (w *waLogrusAdapter) Infof(msg string, args ...any) {
 }
 
 func (w *waLogrusAdapter) Debugf(msg string, args ...any) {
-	if !w.entry.Logger.IsLevelEnabled(logrus.DebugLevel) {
+	if !entryEnabled(w.entry, logrus.DebugLevel) {
 		return
 	}
 
-	if strings.HasSuffix(w.module, "/QRChannel") && strings.HasPrefix(msg, "Emitting QR code") {
-		if w.module != "" {
-			w.entry.Debug("[" + w.module + "] Emitting QR code [redacted]")
-		} else {
-			w.entry.Debug("Emitting QR code [redacted]")
-		}
+	if w.isQRChannel && strings.HasPrefix(msg, "Emitting QR code") {
+		w.entry.Debug(w.qrRedactedLine)
 
 		return
 	}
@@ -154,11 +176,7 @@ func (w *waLogrusAdapter) Sub(module string) waLog.Logger {
 		sub = w.module + "/" + module
 	}
 
-	return &waLogrusAdapter{
-		entry:      w.entry,
-		module:     sub,
-		redactLogs: w.redactLogs,
-	}
+	return newWALoggerWithModule(w.entry, sub, w.redactLogs)
 }
 
 const (
@@ -177,14 +195,17 @@ func (c *Client) logAPICallOnly(op string, attempt int, start time.Time, err err
 		return
 	}
 
-	dur := time.Since(start).Round(time.Millisecond)
 	if err != nil {
-		c.apiLogger.Errorf("%s #%d failed (%s): %v", op, attempt, dur, c.redactErr(err))
+		if entryEnabled(c.apiLogger, logrus.ErrorLevel) {
+			c.apiLogger.Errorf("%s #%d failed (%s): %v", op, attempt, time.Since(start).Round(time.Millisecond), c.redactErr(err))
+		}
 
 		return
 	}
 
-	c.apiLogger.Warnf("%s #%d (%s)", op, attempt, dur)
+	if entryEnabled(c.apiLogger, logrus.WarnLevel) {
+		c.apiLogger.Warnf("%s #%d (%s)", op, attempt, time.Since(start).Round(time.Millisecond))
+	}
 }
 
 // retryAPICall executes fn with bounded exponential backoff on transient WhatsApp
@@ -218,7 +239,7 @@ func (c *Client) retryAPICall(ctx context.Context, op string, fn func() error) e
 			break
 		}
 
-		if c.apiLogger != nil {
+		if entryEnabled(c.apiLogger, logrus.WarnLevel) {
 			c.apiLogger.Warnf("%s #%d retryable error, retrying in %s: %v", op, attempt, wait.Round(time.Millisecond), c.redactErr(err))
 		}
 
